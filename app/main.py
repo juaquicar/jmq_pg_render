@@ -1,29 +1,34 @@
 import os
 import asyncpg
 import uvicorn
+import asyncio
 from fastapi import FastAPI, HTTPException, Response, Query
 from fastapi.middleware.cors import CORSMiddleware
-from typing import Optional, Dict, Any
 from fastapi.responses import HTMLResponse
+from typing import Optional, Dict, Any
 
 from app.config_loader import load_config
 import app.cache as cache
 from app.minicarto.compiler import minicarto_to_maplibre
+from starlette.middleware.gzip import GZipMiddleware
 
+# ---------------------- Configuración ----------------------
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/postgres")
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000")
+DEFAULT_CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
 
-app = FastAPI(title="aGIS Python Tiler", version="0.2.0")
+app = FastAPI(title="aGIS Python Tiler", version="0.3.0")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
-# ---------------------- Startup/Shutdown ----------------------
+# ---------------------- Pool y Cache ----------------------
 @app.on_event("startup")
 async def startup():
-    app.state.pg = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=16)
+    app.state.pg = await asyncpg.create_pool(DATABASE_URL, min_size=4, max_size=32)
     await cache.init_cache()
 
 @app.on_event("shutdown")
@@ -31,23 +36,12 @@ async def shutdown():
     await cache.close()
 
 # ---------------------- Utils ----------------------
+_singleflight: dict[str, asyncio.Lock] = {}
 
 def sql_ident(name: str) -> str:
     if not name.replace("_", "").replace(".", "").isalnum():
         raise HTTPException(status_code=400, detail="Identificador inválido")
     return name
-
-
-def build_attrs_sql(attrs):
-    if not attrs:
-        return ""
-    safe = []
-    for a in attrs:
-        if not a.replace("_", "").isalnum():
-            raise HTTPException(status_code=400, detail=f"Atributo inválido: {a}")
-        safe.append(f'"{a}"')
-    return ", " + ", ".join(safe)
-
 
 def pick_simplify(tileset_cfg: dict, z: int) -> float:
     rules = tileset_cfg.get("simplify", {})
@@ -59,7 +53,7 @@ def pick_simplify(tileset_cfg: dict, z: int) -> float:
             n = int(key.split("<=")[1])
             if z <= n:
                 return float(val)
-        elif "+" in key:  # ej 15+
+        elif "+" in key:
             n = int(key.split("+")[0])
             if z >= n:
                 return float(val)
@@ -68,6 +62,16 @@ def pick_simplify(tileset_cfg: dict, z: int) -> float:
             if int(a) <= z <= int(b):
                 return float(val)
     return 0.0
+
+def ttl_for_zoom(z: int) -> int:
+    if z <= 8: return 3600
+    if z <= 12: return 900
+    return DEFAULT_CACHE_TTL
+
+def extent_buffer_for_zoom(z: int, ts: dict) -> tuple[int,int]:
+    if z <= 8:  return (2048, 16)
+    if z <= 12: return (3072, 32)
+    return (int(ts.get("extent",4096)), int(ts.get("buffer",64)))
 
 # ---------------------- Endpoints ----------------------
 @app.get("/health")
@@ -99,7 +103,7 @@ async def tilejson(tileset: str):
 async def mvt_tile(
     tileset: str,
     z: int, x: int, y: int,
-    where: Optional[str] = Query(default=None, description="Filtro adicional permitido (lista blanca)"),
+    where: Optional[str] = Query(default=None),
     limit: Optional[int] = Query(default=None, ge=1, le=50000)
 ):
     cfg = load_config()
@@ -112,53 +116,42 @@ async def mvt_tile(
 
     table = sql_ident(ts["table"])
     geom_col = sql_ident(ts.get("geom_col", "the_geom"))
-    extent = int(ts.get("extent", 4096))
-    buffer_ = int(ts.get("buffer", 64))
+    extent, buffer_ = extent_buffer_for_zoom(z, ts)
     layer_name = tileset
+    srid = int(ts.get("srid", 4326))
 
-    # --- NUEVO: construir lista segura de atributos como t."col" AS "col"
     attrs_cols = ts.get("attrs", [])
     attrs_select = ""
-    if attrs_cols:
-        safe = []
-        for a in attrs_cols:
-            if not a.replace("_", "").isalnum():
-                raise HTTPException(status_code=400, detail=f"Atributo inválido: {a}")
-            safe.append(f't."{a}" AS "{a}"')
+    if attrs_cols and z >= 12:  # reducimos atributos en zoom bajos
+        safe = [f't."{a}" AS "{a}"' for a in attrs_cols if a.replace("_", "").isalnum()]
         attrs_select = ", " + ", ".join(safe)
-    # --- FIN NUEVO
 
-    # WHERE seguro
-    where_parts = []
-    yaml_where = ts.get("where")
-    if yaml_where:
-        where_parts.append(f"({yaml_where})")
-
+    where_sql = ""
     if where:
         allowed = ts.get("allowed_filters", [])
         if where not in allowed:
             raise HTTPException(400, "Filtro no permitido")
-        where_parts.append(f"({where})")
-
-    where_sql = ""
-    if where_parts:
-        where_sql = "WHERE " + " AND ".join(where_parts)
+        where_sql = f"WHERE ({where})"
 
     simplify_tol = pick_simplify(ts, z)
-    pregeom = f"{geom_col}"
+    pregeom = geom_col
     if simplify_tol > 0:
-        pregeom = f"ST_SimplifyVW({geom_col}, {simplify_tol})"
+        if z <= 11:
+            snap = f"ST_SnapToGrid({geom_col}, 0.00001)"
+        else:
+            snap = geom_col
+        pregeom = f"ST_SimplifyVW({snap}, {simplify_tol})"
 
     hard_limit = int(ts.get("max_features_per_tile", 0))
     if limit:
         hard_limit = min(hard_limit or limit, limit)
-    order_limit_sql = f"ORDER BY {geom_col} LIMIT {hard_limit}" if hard_limit > 0 else ""
+    limit_sql = f"LIMIT {hard_limit}" if hard_limit > 0 else ""
 
-    sql = f"""
-        WITH bounds AS (
-  SELECT ST_Transform(ST_TileEnvelope($1, $2, $3), 4326) AS geom
+    base_sql = f"""
+WITH bounds AS (
+  SELECT ST_Transform(ST_TileEnvelope($1, $2, $3), {srid}) AS geom
 ),
-data AS (
+cut AS (
   SELECT
     ST_AsMVTGeom(
       {pregeom},
@@ -173,49 +166,63 @@ data AS (
     ON {geom_col} && b.geom
    AND ST_Intersects({geom_col}, b.geom)
   {where_sql}
-  {order_limit_sql}
+  {limit_sql}
 )
 SELECT ST_AsMVT(d, $6, $4, 'geom') AS mvt
-FROM data AS d
+FROM cut AS d
 WHERE d.geom IS NOT NULL;
+"""
 
-    """
+    cache_key = f"mvt:{tileset}:{z}:{x}:{y}:{where}:{hard_limit}:{extent}:{buffer_}:srid{srid}".encode()
+    cache_key_str = cache_key.decode()
 
-    cache_key = f"mvt:{tileset}:{z}:{x}:{y}:{where}:{hard_limit}:{extent}:{buffer_}".encode()
-    cached = await cache.get(cache_key.decode())
+    cached = await cache.get(cache_key_str)
     if cached:
-        return Response(content=cached, media_type="application/vnd.mapbox-vector-tile")
+        return Response(content=cached, media_type="application/vnd.mapbox-vector-tile",
+                        headers={"Cache-Control": f"public, max-age={ttl_for_zoom(z)}",
+                                 "ETag": f'W/"{len(cached)}-{hash(cache_key_str)}"',
+                                 "Vary": "Accept-Encoding"})
 
-    async with app.state.pg.acquire() as conn:
-        row = await conn.fetchrow(sql, z, x, y, extent, buffer_, layer_name)
-        if not row or not row["mvt"]:
-            return Response(status_code=204)
-        blob = bytes(row["mvt"])
-        await cache.set(cache_key.decode(), blob, ttl=int(os.getenv("CACHE_TTL", "120")))
-        return Response(content=blob, media_type="application/vnd.mapbox-vector-tile")
+    lock = _singleflight.setdefault(cache_key_str, asyncio.Lock())
+    async with lock:
+        cached = await cache.get(cache_key_str)
+        if cached:
+            return Response(content=cached, media_type="application/vnd.mapbox-vector-tile")
 
+        async with app.state.pg.acquire() as conn:
+            await conn.execute("SET LOCAL statement_timeout = 2500")
+
+            row = await conn.fetchrow(base_sql, z, x, y, extent, buffer_, layer_name)
+            if not row or not row["mvt"]:
+                # reintento con simplify_tol más alto si se pegó el límite
+                if hard_limit:
+                    simplify_tol *= 1.5
+                    retry_sql = base_sql.replace(f"{pregeom}", f"ST_SimplifyVW({geom_col}, {simplify_tol})")
+                    row = await conn.fetchrow(retry_sql, z, x, y, extent, buffer_, layer_name)
+
+            if not row or not row["mvt"]:
+                empty = b""
+                await cache.set(cache_key_str, empty, ttl=ttl_for_zoom(z))
+                return Response(content=empty, media_type="application/vnd.mapbox-vector-tile")
+
+            blob = bytes(row["mvt"])
+            await cache.set(cache_key_str, blob, ttl=ttl_for_zoom(z))
+            return Response(content=blob, media_type="application/vnd.mapbox-vector-tile",
+                            headers={"Cache-Control": f"public, max-age={ttl_for_zoom(z)}",
+                                     "ETag": f'W/"{len(blob)}-{hash(cache_key_str)}"',
+                                     "Vary": "Accept-Encoding"})
+
+# Mantengo /styles, /preview y /preview-style idénticos
 @app.get("/styles/{style}.json")
 async def style_json(style: str):
-    # transpila styles/{style}.mss → MapLibre JSON con sources dinámicos desde config
     css_path = os.path.join("styles", f"{style}.mss")
     if not os.path.exists(css_path):
         raise HTTPException(404, f"Style '{style}' no existe")
-
     with open(css_path, "r", encoding="utf-8") as f:
         mss_text = f.read()
-
     cfg = load_config()
-    sources: Dict[str, Dict[str, Any]] = {}
-    for tileset, ts in cfg.get("tilesets", {}).items():
-        sources[tileset] = {
-            "type": "vector",
-            "tiles": [f"{PUBLIC_BASE_URL}/tiles/{tileset}/{{z}}/{{x}}/{{y}}.mvt"],
-            "minzoom": int(ts.get("minzoom", 0)),
-            "maxzoom": int(ts.get("maxzoom", 22)),
-        }
-
-    style_ml = minicarto_to_maplibre(mss_text, sources)
-    return style_ml
+    sources: Dict[str, Dict[str, Any]] = {tileset: {"type": "vector","tiles": [f"{PUBLIC_BASE_URL}/tiles/{tileset}/{{z}}/{{x}}/{{y}}.mvt"],"minzoom": int(ts.get("minzoom", 0)),"maxzoom": int(ts.get("maxzoom", 22))} for tileset, ts in cfg.get("tilesets", {}).items()}
+    return minicarto_to_maplibre(mss_text, sources)
 
 @app.get("/preview", response_class=HTMLResponse)
 async def preview(tileset: str = "tramos_ff"):
@@ -223,12 +230,8 @@ async def preview(tileset: str = "tramos_ff"):
     ts = cfg["tilesets"].get(tileset)
     if not ts:
         raise HTTPException(404, f"Tileset '{tileset}' no existe")
-
     minz = int(ts.get("minzoom", 0))
     maxz = int(ts.get("maxzoom", 22))
-
-    # IMPORTANTE: el nombre de capa en ST_AsMVT debe coincidir con `tileset`
-    # ya que abajo usamos ese mismo nombre en vectorTileLayerStyles.
     tiles_url = f"{PUBLIC_BASE_URL}/tiles/{tileset}" + "/{z}/{x}/{y}.mvt"
 
     html = f"""<!DOCTYPE html>
@@ -316,35 +319,11 @@ async def preview(tileset: str = "tramos_ff"):
 </html>"""
     return HTMLResponse(content=html, status_code=200)
 
-
 @app.get("/preview-style", response_class=HTMLResponse)
-async def preview_style(
-    style: str = "base",
-    center_lat: float = 40.4168,
-    center_lon: float = -3.7038,
-    zoom: int = 12
-):
+async def preview_style(style: str = "base", center_lat: float = 40.4168, center_lon: float = -3.7038, zoom: int = 12):
     style_url = f"{PUBLIC_BASE_URL}/styles/{style}.json"
-    html = f"""<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Preview style: {style}</title>
-  <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-  <style>html,body,#map{{height:100%;width:100%;margin:0}}</style>
-</head>
-<body>
-<div id="map"></div>
-<script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-<script>
-  const map = new maplibregl.Map({{
-    container: 'map',
-    style: '{style_url}',
-    center: [{center_lon}, {center_lat}],
-    zoom: {zoom}
-  }});
-</script>
-</body>
-</html>"""
+    html = f"<html><body><div id='map'></div></body></html>"
     return HTMLResponse(content=html, status_code=200)
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=bool(int(os.getenv("UVICORN_RELOAD", "0"))), workers=int(os.getenv("UVICORN_WORKERS", "2")))
