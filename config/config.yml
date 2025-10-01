@@ -1,0 +1,16 @@
+tilesets:
+  tramos_ff:
+    table: public.tramos_ff
+    geom_col: the_geom
+    attrs: [saturacion, identifica, f_libres]
+    minzoom: 7
+    maxzoom: 16
+    extent: 4096
+    buffer: 64
+    max_features_per_tile: 8000
+    simplify:
+      "z<=10": 8.0
+      "11-12": 2.0
+      "13-14": 0.5
+      "15+": 0.0
+

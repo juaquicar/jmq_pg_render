@@ -1,0 +1,9 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+asyncpg==0.29.0
+pyyaml==6.0.2
+aioredis==2.0.1
+redis>=5.0
+# opcional (más rápido):
+hiredis>=2.0
+pyyaml>=6.0   # si cargas YAML en config_loader
